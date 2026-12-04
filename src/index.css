@@ -469,17 +469,23 @@ body {
   color: #f8fafc;
 }
 
+/* Hide redundant XRBlocks simulator key hint overlay so game HUD remains unobstructed */
+xrblocks-simulator-overlay-instructions,
+xrblocks-simulator-instructions {
+  display: none !important;
+}
+
 /* COLLAPSIBLE BOTTOM CONTROL DOCK */
 .nv-bottom-dock {
   position: absolute;
-  bottom: 18px;
+  bottom: 16px;
   left: 50%;
   transform: translateX(-50%);
   display: flex;
   flex-direction: column;
   align-items: center;
   pointer-events: auto;
-  max-width: min(940px, 94vw);
+  max-width: min(1120px, 96vw);
 }
 
 .nv-dock-toggle {
@@ -511,7 +517,7 @@ body {
   color: #f8fafc;
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 8px;
-  padding: 7px 12px;
+  padding: 6px 10px;
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
@@ -1602,6 +1608,6 @@ body {
   }
 
   .nv-bottom-center-stack {
-    bottom: 146px;
+    bottom: 188px;
   }
 }
