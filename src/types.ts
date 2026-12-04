@@ -207,6 +207,7 @@ export interface SaveGameData {
   health: number;
   armor: number;
   currentMissionIndex: number;
+  currentStepIndex?: number;
   completedMissionIds: string[];
   collectedPackageIds: string[];
   ownedBusinessIds: string[];
@@ -221,4 +222,46 @@ export interface SaveGameData {
   }[];
   timeOfDay: number;
   weather: WeatherType;
+  bestCircuitMs?: number | null;
+  playtimeSeconds?: number;
+}
+
+export interface OnlinePlayerInfo {
+  clientId: string;
+  userId: string | null;
+  username: string;
+  inGame: boolean;
+  district: string;
+  x: number;
+  z: number;
+  heading: number;
+  vehicle: string | null;
+  wantedLevel: number;
+  outfitId: string;
+}
+
+export interface LeaderboardEntry {
+  rank: number;
+  userId: string;
+  username: string;
+  isGuest: boolean;
+  outfitId: string;
+  cash: number;
+  reputation: number;
+  missionsCompleted: number;
+  packagesCollected: number;
+  businessesOwned: number;
+  bestCircuitMs: number | null;
+  playtimeSeconds: number;
+  updatedAt: string;
+  isOnline: boolean;
+}
+
+export interface CityEventRecord {
+  id: string;
+  eventType: 'mission' | 'wanted' | 'property' | 'biochem' | 'chat' | 'arrival';
+  actorName: string;
+  message: string;
+  district: string | null;
+  createdAt: string;
 }

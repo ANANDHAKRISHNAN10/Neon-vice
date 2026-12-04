@@ -418,7 +418,7 @@ export function buildNeonViceCity(maxAnisotropy = 4): BuiltCity {
     'Ocean Drive Safehouse & Wardrobe',
     'Press E to Save Game, Heal & Change Outfit',
     'safehouse',
-    new THREE.Vector3(65, 0, 25),
+    new THREE.Vector3(67, 0, 25),
     0x38bdf8,
   );
 
@@ -428,7 +428,7 @@ export function buildNeonViceCity(maxAnisotropy = 4): BuiltCity {
     'Vice Tactical Arms & Armor',
     'Press E to Browse Weapons, Ammo & Body Armor',
     'weapon_shop',
-    new THREE.Vector3(-28, 0, -12),
+    new THREE.Vector3(-31, 0, -10),
     0xf43f5e,
   );
 
@@ -438,7 +438,7 @@ export function buildNeonViceCity(maxAnisotropy = 4): BuiltCity {
     'Vice Exotic Customs & Respray',
     'Press E to Repair Vehicle & Clear Wanted Heat ($300)',
     'garage',
-    new THREE.Vector3(-68, 0, 22),
+    new THREE.Vector3(-72, 0, 22),
     0xfbbf24,
   );
 
@@ -448,7 +448,7 @@ export function buildNeonViceCity(maxAnisotropy = 4): BuiltCity {
     'Port Vice Bio-Chem Synthesis Lab',
     'Press E to Open Live PubChem Molecular Inspector',
     'biochem_lab',
-    new THREE.Vector3(-22, 0, 88),
+    new THREE.Vector3(-22, 0, 86),
     0x10b981,
   );
 
@@ -473,8 +473,8 @@ export function buildNeonViceCity(maxAnisotropy = 4): BuiltCity {
     [2, -68, 'Downtown North Plaza'],
     [-28, -32, 'Downtown Alley'],
     [28, 28, 'Downtown South'],
-    [-68, -50, 'Starlight West Villa'],
-    [-68, 52, 'Starlight Industrial Edge'],
+    [-72, -50, 'Starlight West Villa'],
+    [-72, 52, 'Starlight Industrial Edge'],
     [-118, -65, 'Airport North Threshold'],
     [-118, 65, 'Airport South Hangar'],
     [-45, 88, 'Port Vice Container Yard'],

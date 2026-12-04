@@ -5,6 +5,7 @@ import {
   WATER_EAST_X,
   WEAPON_SPECS,
 } from '../constants';
+import type { AuthUser } from '../services/BackendService';
 import {
   fetchPubChemCompound,
   PRESET_LAB_COMPOUNDS,
@@ -14,14 +15,17 @@ import {
   ActiveNPC,
   ActiveVehicle,
   BusinessProperty,
+  CityEventRecord,
   CollectiblePackage,
   GameMode,
   NPCRole,
+  OnlinePlayerInfo,
   VehicleClass,
   WeaponId,
   WeaponState,
   WeatherType,
 } from '../types';
+import { escapeHtml, PortalView } from './PortalView';
 
 export interface HUDCallbacks {
   onStartNewGame: () => void;
@@ -42,6 +46,14 @@ export interface HUDCallbacks {
   onSetMode: (mode: GameMode) => void;
   onRestartMission: () => void;
   onCompoundVerified: (compoundName: string) => void;
+  onAuthSuccess: (user: AuthUser) => void;
+  onLogout: () => void;
+  onSyncCloudNow: () => void;
+  onVirtualMove: (x: number, z: number) => void;
+  onVirtualLook: (dx: number, dy: number) => void;
+  onVirtualFire: (down: boolean) => void;
+  onVirtualInteract: () => void;
+  onVirtualJump: () => void;
 }
 
 export interface HUDStateSnapshot {
@@ -86,6 +98,20 @@ export interface HUDStateSnapshot {
   activeOutfitId: string;
   storedVehicles: VehicleClass[];
   completedMissionIds: string[];
+  authUser: AuthUser | null;
+  hasCloudSave: boolean;
+  cloudSyncStatus: 'local' | 'syncing' | 'synced' | 'offline';
+  onlineCount: number;
+  onlinePlayers: OnlinePlayerInfo[];
+  playtimeSeconds: number;
+  bestCircuitMs: number | null;
+  lastMissionComplete: {
+    title: string;
+    rewardCash: number;
+    rewardRep: number;
+    durationMs: number | null;
+  } | null;
+  pointerLocked: boolean;
 }
 
 export class GameHUD {
@@ -133,6 +159,10 @@ export class GameHUD {
   private labLoading = false;
   private labError: string | null = null;
   private lastSnapshot: HUDStateSnapshot | null = null;
+  private portalView!: PortalView;
+  private onlineHudEl!: HTMLElement;
+  private syncHudEl!: HTMLElement;
+  private camHintEl!: HTMLElement;
 
   constructor(callbacks: HUDCallbacks) {
     this.callbacks = callbacks;
@@ -140,41 +170,35 @@ export class GameHUD {
     this.root.id = 'neon-vice-ui-shell';
     document.body.appendChild(this.root);
     this.buildDOM();
+    this.portalView = new PortalView(this.titleOverlay, {
+      onStartNewGame: () => this.callbacks.onStartNewGame(),
+      onContinueGame: () => this.callbacks.onContinueGame(),
+      onOpenLabModal: () => this.callbacks.onSetMode(GameMode.BIOCHEM_LAB),
+      onAuthSuccess: (user) => this.callbacks.onAuthSuccess(user),
+      onLogout: () => this.callbacks.onLogout(),
+    });
+    void this.portalView.bootstrap();
+  }
+
+  public refreshPortalState(): void {
+    if (this.lastSnapshot) {
+      this.portalView.setState({
+        authUser: this.lastSnapshot.authUser,
+        hasSave: this.lastSnapshot.hasSaveData,
+        onlineCount: this.lastSnapshot.onlineCount,
+      });
+    }
+    void this.portalView.refreshAllData();
+  }
+
+  public pushLiveEvent(ev: CityEventRecord): void {
+    this.portalView?.pushEvent(ev);
   }
 
   private buildDOM() {
     this.root.innerHTML = `
-      <!-- 1. TITLE SCREEN -->
-      <div id="nv-title-screen" class="nv-overlay-screen">
-        <div class="nv-title-scrim">
-          <div class="nv-title-content">
-            <div class="nv-kicker">1986 TROPICAL OPEN-WORLD ACTION</div>
-            <svg class="nv-logo-svg" viewBox="0 0 680 150" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="Neon Vice">
-              <defs>
-                <linearGradient id="nvGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                  <stop offset="0%" stop-color="#00F0FF" />
-                  <stop offset="50%" stop-color="#FF2A85" />
-                  <stop offset="100%" stop-color="#FFBE0B" />
-                </linearGradient>
-              </defs>
-              <text x="50%" y="92" text-anchor="middle" fill="url(#nvGrad)" font-family="'Chakra Petch', sans-serif" font-weight="700" font-style="italic" font-size="92" letter-spacing="6">NEON VICE</text>
-              <line x1="90" y1="114" x2="590" y2="114" stroke="#00F0FF" stroke-width="3" stroke-opacity="0.7" />
-              <text x="50%" y="140" text-anchor="middle" fill="#F8FAFC" font-family="'Plus Jakarta Sans', sans-serif" font-weight="600" font-size="16" letter-spacing="10">CITY OF SYNDICATES &amp; SUNSETS</text>
-            </svg>
-            <p class="nv-title-subtitle">
-              Explore Ocean Drive, Vice Downtown, Starlight West, and Port Vice Harbor. Command 6 vehicle classes, tune into 4 procedural synthwave radio stations, survive 5-star police pursuits, and build your empire.
-            </p>
-            <div class="nv-title-actions">
-              <button id="btn-start-game" class="nv-btn nv-btn-primary">Start New Game (Enter)</button>
-              <button id="btn-continue-game" class="nv-btn nv-btn-secondary">Continue Saved Empire</button>
-              <button id="btn-title-biochem" class="nv-btn nv-btn-ghost">Bio-Chem Forensic Lab</button>
-            </div>
-            <div class="nv-control-hint-line">
-              WASD Move / Drive · Mouse Aim &amp; Look · E / F Enter Vehicle or Interact · Space Jump / Drift · Tab Weapon Wheel · M City Map · Esc Pause
-            </div>
-          </div>
-        </div>
-      </div>
+      <!-- 1. FULL WEBSITE PORTAL & TITLE OVERLAY -->
+      <div id="nv-title-screen" class="nv-overlay-screen nvp-scroll-root"></div>
 
       <!-- 2. ACTIVE PLAYFIELD HUD (LOW OCCLUSION) -->
       <div id="nv-play-hud" class="nv-hud-layer" style="display: none;">
@@ -184,6 +208,10 @@ export class GameHUD {
             <span id="nv-hud-district">Ocean Drive Beach</span>
             <span aria-hidden="true">·</span>
             <span id="nv-hud-radio">FLASH 86.5 FM</span>
+            <span aria-hidden="true">·</span>
+            <span id="nv-hud-online" style="color:#10b981;">1 Online</span>
+            <span aria-hidden="true">·</span>
+            <span id="nv-hud-sync" style="color:#94a3b8;">Local</span>
           </div>
           <div id="nv-mission-box" class="nv-mission-card">
             <div class="nv-mission-header">
@@ -192,6 +220,7 @@ export class GameHUD {
             </div>
             <div id="nv-mission-desc" class="nv-mission-desc">Head to the Downtown Plaza marker and pick up the stashed Sports Car.</div>
           </div>
+          <div id="nv-cam-hint" class="nv-cam-hint">Click viewport for 360° camera · Esc Menu</div>
         </div>
 
         <!-- Top-Center Notification Toast -->
@@ -274,7 +303,20 @@ export class GameHUD {
             <button id="dock-btn-weather" class="nv-dock-btn">Atmosphere</button>
             <button id="dock-btn-radio" class="nv-dock-btn">Tune Radio (Q)</button>
             <button id="dock-btn-mute" class="nv-dock-btn">Audio On</button>
+            <button id="dock-btn-portal" class="nv-dock-btn">Portal</button>
             <button id="dock-btn-pause" class="nv-dock-btn">Menu (Esc)</button>
+          </div>
+        </div>
+
+        <!-- Mobile / Touch Virtual Controls (visible on coarse pointers) -->
+        <div id="nv-touch-controls" class="nv-touch-controls">
+          <div id="nv-touch-pad" class="nv-touch-pad" aria-label="Movement joystick">
+            <div id="nv-touch-knob" class="nv-touch-knob"></div>
+          </div>
+          <div class="nv-touch-actions">
+            <button id="touch-btn-interact" class="nv-touch-btn">Enter / Use</button>
+            <button id="touch-btn-jump" class="nv-touch-btn">Jump / Drift</button>
+            <button id="touch-btn-fire" class="nv-touch-btn nv-touch-fire">Fire</button>
           </div>
         </div>
       </div>
@@ -302,6 +344,9 @@ export class GameHUD {
     this.vehicleNameEl = this.root.querySelector('#nv-vehicle-name')!;
     this.radioEl = this.root.querySelector('#nv-hud-radio')!;
     this.districtEl = this.root.querySelector('#nv-hud-district')!;
+    this.onlineHudEl = this.root.querySelector('#nv-hud-online')!;
+    this.syncHudEl = this.root.querySelector('#nv-hud-sync')!;
+    this.camHintEl = this.root.querySelector('#nv-cam-hint')!;
     this.missionBoxEl = this.root.querySelector('#nv-mission-box')!;
     this.missionTitleEl = this.root.querySelector('#nv-mission-title')!;
     this.missionDescEl = this.root.querySelector('#nv-mission-desc')!;
@@ -319,18 +364,6 @@ export class GameHUD {
   }
 
   private bindStaticEvents() {
-    this.root
-      .querySelector('#btn-start-game')
-      ?.addEventListener('click', () => this.callbacks.onStartNewGame());
-    this.root
-      .querySelector('#btn-continue-game')
-      ?.addEventListener('click', () => this.callbacks.onContinueGame());
-    this.root
-      .querySelector('#btn-title-biochem')
-      ?.addEventListener('click', () =>
-        this.callbacks.onSetMode(GameMode.BIOCHEM_LAB),
-      );
-
     const toggleDockBtn = this.root.querySelector('#btn-toggle-dock')!;
     const dockBody = this.root.querySelector('#nv-dock-body') as HTMLElement;
     toggleDockBtn.addEventListener('click', () => {
@@ -376,10 +409,74 @@ export class GameHUD {
       .querySelector('#dock-btn-mute')
       ?.addEventListener('click', () => this.callbacks.onToggleMute());
     this.root
+      .querySelector('#dock-btn-portal')
+      ?.addEventListener('click', () => {
+        this.callbacks.onSyncCloudNow();
+        this.callbacks.onSetMode(GameMode.TITLE);
+        void this.portalView.refreshAllData();
+      });
+    this.root
       .querySelector('#dock-btn-pause')
       ?.addEventListener('click', () =>
         this.callbacks.onSetMode(GameMode.PAUSED),
       );
+
+    this.bindTouchControls();
+  }
+
+  private bindTouchControls() {
+    const pad = this.root.querySelector('#nv-touch-pad') as HTMLElement | null;
+    const knob = this.root.querySelector('#nv-touch-knob') as HTMLElement | null;
+    if (pad && knob) {
+      let activeId: number | null = null;
+      const updateStick = (clientX: number, clientY: number) => {
+        const rect = pad.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const maxR = rect.width * 0.4;
+        let dx = clientX - cx;
+        let dy = clientY - cy;
+        const dist = Math.hypot(dx, dy);
+        if (dist > maxR) {
+          dx = (dx / dist) * maxR;
+          dy = (dy / dist) * maxR;
+        }
+        knob.style.transform = `translate(${dx}px, ${dy}px)`;
+        this.callbacks.onVirtualMove(dx / maxR, -dy / maxR);
+      };
+      pad.addEventListener('pointerdown', (e) => {
+        activeId = e.pointerId;
+        pad.setPointerCapture(e.pointerId);
+        updateStick(e.clientX, e.clientY);
+      });
+      pad.addEventListener('pointermove', (e) => {
+        if (e.pointerId === activeId) updateStick(e.clientX, e.clientY);
+      });
+      const reset = () => {
+        activeId = null;
+        knob.style.transform = 'translate(0px, 0px)';
+        this.callbacks.onVirtualMove(0, 0);
+      };
+      pad.addEventListener('pointerup', reset);
+      pad.addEventListener('pointercancel', reset);
+    }
+
+    const fireBtn = this.root.querySelector('#touch-btn-fire');
+    fireBtn?.addEventListener('pointerdown', () =>
+      this.callbacks.onVirtualFire(true),
+    );
+    fireBtn?.addEventListener('pointerup', () =>
+      this.callbacks.onVirtualFire(false),
+    );
+    fireBtn?.addEventListener('pointercancel', () =>
+      this.callbacks.onVirtualFire(false),
+    );
+    this.root
+      .querySelector('#touch-btn-interact')
+      ?.addEventListener('click', () => this.callbacks.onVirtualInteract());
+    this.root
+      .querySelector('#touch-btn-jump')
+      ?.addEventListener('click', () => this.callbacks.onVirtualJump());
   }
 
   public toggleBottomDock(btnEl?: HTMLElement, bodyEl?: HTMLElement) {
@@ -399,16 +496,15 @@ export class GameHUD {
 
     // 1. Toggle screen visibility
     this.titleOverlay.style.display =
-      snap.mode === GameMode.TITLE ? 'flex' : 'none';
+      snap.mode === GameMode.TITLE ? 'block' : 'none';
     this.playHudOverlay.style.display =
       snap.mode === GameMode.TITLE ? 'none' : 'block';
 
-    const continueBtn = this.root.querySelector(
-      '#btn-continue-game',
-    ) as HTMLButtonElement | null;
-    if (continueBtn) {
-      continueBtn.style.display = snap.hasSaveData ? 'inline-flex' : 'none';
-    }
+    this.portalView.setState({
+      authUser: snap.authUser,
+      hasSave: snap.hasSaveData,
+      onlineCount: snap.onlineCount,
+    });
 
     if (snap.mode === GameMode.TITLE) {
       this.modalContainer.style.display = 'none';
@@ -423,6 +519,16 @@ export class GameHUD {
     this.radioEl.textContent = snap.drivingVehicle
       ? `${snap.radioName}`
       : 'ON FOOT';
+    this.onlineHudEl.textContent = `${snap.onlineCount} Online`;
+    this.syncHudEl.textContent =
+      snap.cloudSyncStatus === 'synced'
+        ? 'Cloud Synced'
+        : snap.cloudSyncStatus === 'syncing'
+          ? 'Syncing...'
+          : snap.cloudSyncStatus === 'offline'
+            ? 'Offline Save'
+            : 'Local Save';
+    this.camHintEl.style.display = snap.pointerLocked ? 'none' : 'inline-block';
 
     const hpPct = Math.max(
       0,
@@ -610,6 +716,20 @@ export class GameHUD {
       }
     }
 
+    // Remote Online Operatives on Minimap
+    for (const op of snap.onlinePlayers) {
+      if (!op.inGame) continue;
+      const ox = cx + (op.x - snap.playerPos.x) * scale;
+      const oy = cy + (op.z - snap.playerPos.z) * scale;
+      ctx.fillStyle = '#a855f7';
+      ctx.beginPath();
+      ctx.arc(ox, oy, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
     // Active Mission Target Waypoint
     if (snap.missionTargetPos) {
       const tx = cx + (snap.missionTargetPos.x - snap.playerPos.x) * scale;
@@ -725,6 +845,20 @@ export class GameHUD {
       ctx.fill();
     }
 
+    // Remote Online Operatives on Full Map
+    for (const op of snap.onlinePlayers) {
+      if (!op.inGame) continue;
+      const ox = cx + op.x * scale;
+      const oz = cy + op.z * scale;
+      ctx.fillStyle = '#a855f7';
+      ctx.beginPath();
+      ctx.arc(ox, oz, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#e2e8f0';
+      ctx.font = '600 10px "Plus Jakarta Sans", sans-serif';
+      ctx.fillText(op.username, ox + 8, oz + 3);
+    }
+
     // Player Position
     const px = cx + snap.playerPos.x * scale;
     const pz = cy + snap.playerPos.z * scale;
@@ -806,7 +940,8 @@ export class GameHUD {
               <p class="nv-legend-desc">${snap.activeMissionTitle} — ${snap.activeStepInstruction}</p>
               <h3 class="nv-section-sub">City Legend</h3>
               <div class="nv-legend-list">
-                <div><span style="color:#ff2a85;">●</span> Player Location (${Math.round(snap.playerPos.x)}, ${Math.round(snap.playerPos.z)})</div>
+                <div><span style="color:#ff2a85;">●</span> Your Location (${Math.round(snap.playerPos.x)}, ${Math.round(snap.playerPos.z)})</div>
+                <div><span style="color:#a855f7;">●</span> Online Operatives (${snap.onlinePlayers.filter((p) => p.inGame).length} in city)</div>
                 <div><span style="color:#ffbe0b;">●</span> Active Mission Waypoint</div>
                 <div><span style="color:#10b981;">●</span> Owned Syndicate Property</div>
                 <div><span style="color:#a855f7;">●</span> Available Property for Purchase</div>
@@ -854,10 +989,31 @@ export class GameHUD {
               </div>
             </div>
             <div class="nv-modal-actions">
-              <button class="nv-btn nv-btn-primary" id="btn-save-game">Save Progress to Safehouse</button>
+              <button class="nv-btn nv-btn-primary" id="btn-save-game">Save &amp; Sync to Cloud</button>
               <button class="nv-btn nv-btn-secondary" id="btn-restart-mission">Restart Active Mission</button>
-              <button class="nv-btn nv-btn-ghost" id="btn-exit-title">Exit to Title Screen</button>
+              <button class="nv-btn nv-btn-ghost" id="btn-exit-title">Open Web Portal</button>
             </div>
+          </div>
+        </div>
+      `;
+    } else if (snap.mode === GameMode.MISSION_COMPLETE) {
+      const done = snap.lastMissionComplete;
+      const secs = done?.durationMs ? `${(done.durationMs / 1000).toFixed(1)}s` : '—';
+      this.modalContainer.innerHTML = `
+        <div class="nv-modal-card" style="text-align: center;">
+          <div class="nv-kicker" style="margin-bottom:8px;">SYNDICATE CONTRACT COMPLETE</div>
+          <h2 class="nv-modal-title" style="color: #10b981; font-size: 2rem;">MISSION PASSED</h2>
+          <p class="nv-legend-desc" style="margin: 12px 0 18px;">
+            ${escapeHtml(done?.title ?? snap.activeMissionTitle)}
+          </p>
+          <div class="nv-item-row" style="justify-content:center;gap:28px;margin-bottom:20px;">
+            <div><div class="nv-item-meta">Cash Payout</div><strong style="color:#10b981;">+$${(done?.rewardCash ?? 0).toLocaleString()}</strong></div>
+            <div><div class="nv-item-meta">Reputation</div><strong style="color:#00f0ff;">+${done?.rewardRep ?? 0} REP</strong></div>
+            <div><div class="nv-item-meta">Clear Time</div><strong style="color:#ffbe0b;">${secs}</strong></div>
+          </div>
+          <div class="nv-modal-actions" style="justify-content:center;">
+            <button class="nv-btn nv-btn-primary" id="modal-close">Continue Empire</button>
+            <button class="nv-btn nv-btn-secondary" id="btn-exit-title">View Leaderboard</button>
           </div>
         </div>
       `;
@@ -1036,7 +1192,7 @@ export class GameHUD {
         </div>
 
         <div class="nv-sci-search-row">
-          <input id="chem-input" type="text" class="nv-sci-input" placeholder="Enter compound name (e.g. Lidocaine, Epinephrine, Caffeine)..." value="${p?.queryName ?? 'Lidocaine'}" />
+          <input id="chem-input" type="text" class="nv-sci-input" placeholder="Enter compound name (e.g. Lidocaine, Epinephrine, Caffeine)..." value="${escapeHtml(p?.queryName ?? 'Lidocaine')}" />
           <button id="btn-chem-search" class="nv-btn nv-btn-sm nv-btn-primary">Run PubChem Assay</button>
         </div>
 
@@ -1044,25 +1200,25 @@ export class GameHUD {
           this.labLoading
             ? `<div class="nv-sci-status">Querying NCBI PubChem PUG REST API...</div>`
             : this.labError
-              ? `<div class="nv-sci-status" style="color:#f43f5e;">${this.labError}</div>`
+              ? `<div class="nv-sci-status" style="color:#f43f5e;">${escapeHtml(this.labError)}</div>`
               : p
                 ? `
           <div class="nv-sci-split">
             <div class="nv-sci-structure-box">
-              <img src="${p.image2dUrl}" alt="2D chemical structure of ${p.queryName}" referrerpolicy="no-referrer" class="nv-sci-img" />
+              <img src="${escapeHtml(p.image2dUrl)}" alt="2D chemical structure of ${escapeHtml(p.queryName)}" referrerpolicy="no-referrer" class="nv-sci-img" />
               <div class="nv-sci-provenance">
-                <span>[Calculated by PubChem PUG REST]</span>
+                <span>[${p.fromCache ? 'Cached by Port Vice Postgres' : 'Calculated by PubChem PUG REST'}]</span>
                 <span>·</span>
-                <a href="${p.pubchemRecordUrl}" target="_blank" rel="noopener noreferrer">CID ${p.cid} Record ↗</a>
+                <a href="${escapeHtml(p.pubchemRecordUrl)}" target="_blank" rel="noopener noreferrer">CID ${p.cid} Record ↗</a>
               </div>
             </div>
             <div class="nv-sci-metrics">
               <div class="nv-sci-title-row">
-                <h3>${p.queryName} (CID ${p.cid})</h3>
+                <h3>${escapeHtml(p.queryName)} (CID ${p.cid})</h3>
                 <span>${p.lipinskiPass ? 'Lipinski Pass (Oral Bioavailable)' : 'Lipinski Alert'}</span>
               </div>
               <div class="nv-sci-table tabular-nums">
-                <div><span>Molecular Formula</span><strong>${p.molecularFormula}</strong></div>
+                <div><span>Molecular Formula</span><strong>${escapeHtml(p.molecularFormula)}</strong></div>
                 <div><span>Molecular Weight</span><strong>${p.molecularWeight.toFixed(2)} g/mol</strong></div>
                 <div><span>Lipophilicity (XLogP)</span><strong>${p.xLogP.toFixed(2)}</strong></div>
                 <div><span>Topological PSA (TPSA)</span><strong>${p.tpsa.toFixed(1)} Å²</strong></div>
@@ -1072,7 +1228,7 @@ export class GameHUD {
               </div>
               <div class="nv-sci-smiles">
                 <span>Canonical SMILES:</span>
-                <code>${p.canonicalSmiles}</code>
+                <code>${escapeHtml(p.canonicalSmiles)}</code>
               </div>
             </div>
           </div>
@@ -1223,7 +1379,9 @@ export class GameHUD {
     this.modalContainer
       .querySelector('#btn-exit-title')
       ?.addEventListener('click', () => {
+        this.callbacks.onSyncCloudNow();
         this.callbacks.onSetMode(GameMode.TITLE);
+        void this.portalView.refreshAllData();
       });
 
     const volSlider = this.modalContainer.querySelector(

@@ -19,6 +19,7 @@ import {
   CollectiblePackage,
   GameMode,
   NPCRole,
+  OnlinePlayerInfo,
   SaveGameData,
   TrafficSignal,
   VehicleClass,
@@ -26,6 +27,7 @@ import {
   WeaponState,
   WeatherType,
 } from '../types';
+import { AuthUser, backendService } from '../services/BackendService';
 import { GameHUD, HUDStateSnapshot } from '../ui/GameHUD';
 import { buildNeonViceCity, InteractiveZone } from '../world/CityBuilder';
 import {
@@ -149,6 +151,21 @@ export class NeonViceGame extends xb.Script {
   private spatialCard?: xb.UICard;
   private spatialStatusText?: xb.UIText;
 
+  // Backend, Cloud Save & Live Multiplayer
+  private authUser: AuthUser | null = null;
+  private hasCloudSave = false;
+  private cloudSyncStatus: 'local' | 'syncing' | 'synced' | 'offline' = 'local';
+  private onlineCount = 1;
+  private onlinePlayers: OnlinePlayerInfo[] = [];
+  private remotePlayerMeshes = new Map<string, THREE.Group>();
+  private presenceTimer = 0;
+  private autoSaveTimer = 0;
+  private playtimeSeconds = 0;
+  private missionStartedAtMs = performance.now();
+  private bestCircuitMs: number | null = null;
+  private lastMissionComplete: HUDStateSnapshot['lastMissionComplete'] = null;
+  private virtualMove = { x: 0, z: 0 };
+
   public init() {
     this.setupRendererAndEnvironment();
     this.initInventoryAndMissions();
@@ -158,6 +175,7 @@ export class NeonViceGame extends xb.Script {
     this.spawnInitialNPCs();
     this.createSpatialDashboardCard();
     this.setupHUDAndInputs();
+    this.initBackendConnection();
 
     // Hide default XR entry overlay so our Title Screen & HUD own the viewport cleanly
     const xrWrapper = document.getElementById('XRButtonWrapper');
@@ -594,11 +612,19 @@ export class NeonViceGame extends xb.Script {
         if (this.mode === GameMode.WASTED && nextMode === GameMode.PLAYING) {
           this.respawnPlayer();
         }
+        if (nextMode !== GameMode.PLAYING && document.pointerLockElement) {
+          try {
+            document.exitPointerLock();
+          } catch {
+            // Ignore pointer lock exit errors
+          }
+        }
         this.mode = nextMode;
         this.sound.playUIClick();
       },
       onRestartMission: () => {
         this.currentStepIndex = 0;
+        this.missionStartedAtMs = performance.now();
         this.syncMissionWaypoint();
         this.showToast('Mission Restarted from Checkpoint 1');
       },
@@ -607,6 +633,44 @@ export class NeonViceGame extends xb.Script {
         const step = mission?.steps[this.currentStepIndex];
         if (step && step.compoundQuery) {
           this.showToast(`PubChem Assay Verified: ${compoundName}`);
+        }
+      },
+      onAuthSuccess: (user) => {
+        this.authUser = user;
+        this.hud.refreshPortalState();
+        void this.refreshAuthSaveSummary();
+      },
+      onLogout: () => {
+        void this.handleLogout();
+      },
+      onSyncCloudNow: () => {
+        void this.syncCloudSave(true);
+      },
+      onVirtualMove: (x, z) => {
+        this.virtualMove.x = x;
+        this.virtualMove.z = z;
+      },
+      onVirtualLook: (dx, dy) => {
+        this.cameraYaw -= dx * 0.004 * this.mouseSensitivity;
+        this.cameraPitch = THREE.MathUtils.clamp(
+          this.cameraPitch + dy * 0.003 * this.mouseSensitivity,
+          -0.25,
+          1.15,
+        );
+      },
+      onVirtualFire: (down) => {
+        this.fireHeld = down;
+        if (down) this.tryAttackOrFire();
+      },
+      onVirtualInteract: () => {
+        if (this.mode === GameMode.PLAYING) {
+          this.handleContextualInteract();
+        }
+      },
+      onVirtualJump: () => {
+        if (this.mode === GameMode.PLAYING && !this.drivingVehicle && this.isGrounded) {
+          this.playerVel.y = 7.8;
+          this.isGrounded = false;
         }
       },
     });
@@ -624,8 +688,24 @@ export class NeonViceGame extends xb.Script {
     window.addEventListener('mousedown', (e) => {
       if (this.mode !== GameMode.PLAYING) return;
       const target = e.target as HTMLElement | null;
-      if (target && target.closest('.nv-bottom-dock, .nv-modal-card, button')) {
+      if (
+        target &&
+        target.closest('.nv-bottom-dock, .nv-modal-card, .nv-touch-controls, button, input, select, a')
+      ) {
         return;
+      }
+      const rendererDom = (xb.core.renderer as unknown as { domElement?: HTMLElement })
+        ?.domElement;
+      if (
+        rendererDom &&
+        !document.pointerLockElement &&
+        window.matchMedia('(pointer: fine)').matches
+      ) {
+        try {
+          rendererDom.requestPointerLock?.();
+        } catch {
+          // Pointer lock optional
+        }
       }
       if (e.button === 0) {
         this.fireHeld = true;
@@ -670,15 +750,18 @@ export class NeonViceGame extends xb.Script {
 
   private handleKeyDown(e: KeyboardEvent) {
     const activeEl = document.activeElement;
-    if (activeEl && activeEl.tagName === 'INPUT') return;
+    if (
+      activeEl &&
+      (activeEl.tagName === 'INPUT' ||
+        activeEl.tagName === 'TEXTAREA' ||
+        activeEl.tagName === 'SELECT')
+    ) {
+      return;
+    }
 
     this.keysHeld.add(e.code);
 
     if (this.mode === GameMode.TITLE) {
-      if (e.code === 'Enter' || e.code === 'Space') {
-        e.preventDefault();
-        this.startNewGame();
-      }
       return;
     }
 
@@ -686,6 +769,13 @@ export class NeonViceGame extends xb.Script {
       e.preventDefault();
       this.mode =
         this.mode === GameMode.PLAYING ? GameMode.PAUSED : GameMode.PLAYING;
+      if (this.mode !== GameMode.PLAYING && document.pointerLockElement) {
+        try {
+          document.exitPointerLock();
+        } catch {
+          // Ignore
+        }
+      }
       this.sound.playUIClick();
       return;
     }
@@ -694,6 +784,13 @@ export class NeonViceGame extends xb.Script {
       e.preventDefault();
       this.mode =
         this.mode === GameMode.MAP ? GameMode.PLAYING : GameMode.MAP;
+      if (this.mode !== GameMode.PLAYING && document.pointerLockElement) {
+        try {
+          document.exitPointerLock();
+        } catch {
+          // Ignore
+        }
+      }
       this.sound.playUIClick();
       return;
     }
@@ -704,6 +801,13 @@ export class NeonViceGame extends xb.Script {
         this.mode === GameMode.WEAPON_WHEEL
           ? GameMode.PLAYING
           : GameMode.WEAPON_WHEEL;
+      if (this.mode !== GameMode.PLAYING && document.pointerLockElement) {
+        try {
+          document.exitPointerLock();
+        } catch {
+          // Ignore
+        }
+      }
       this.sound.playUIClick();
       return;
     }
@@ -738,43 +842,108 @@ export class NeonViceGame extends xb.Script {
     }
   }
 
-  private startNewGame() {
-    this.cash = 1000;
-    this.reputation = 50;
-    this.health = 100;
-    this.armor = 50;
-    this.wantedLevel = 0;
-    this.currentMissionIndex = 0;
-    this.currentStepIndex = 0;
-    this.completedMissionIds = [];
-    this.playerPos.set(62, 0, 18);
-    this.playerGroup.position.copy(this.playerPos);
-    if (this.drivingVehicle) {
-      this.exitVehicle();
-    }
-    this.syncMissionWaypoint();
-    this.mode = GameMode.PLAYING;
-    this.sound.playMissionFanfare();
-    this.triggerStepDialogue();
+  private initBackendConnection() {
+    backendService.connectRealtime();
+    backendService.subscribe({
+      onPlayers: (players, count) => {
+        this.onlinePlayers = players;
+        this.onlineCount = count;
+        this.syncRemotePlayerMeshes(players);
+      },
+      onCityEvent: (ev) => {
+        if (
+          this.mode === GameMode.PLAYING &&
+          ev.eventType !== 'arrival' &&
+          ev.actorName !== this.authUser?.username
+        ) {
+          this.showToast(`[${ev.actorName}] ${ev.message}`);
+        }
+        this.hud.pushLiveEvent(ev);
+      },
+    });
+    void this.refreshAuthSaveSummary();
   }
 
-  private saveGame() {
-    const data: SaveGameData = {
-      cash: this.cash,
-      reputation: this.reputation,
-      health: this.maxHealth,
-      armor: this.armor,
+  private async refreshAuthSaveSummary() {
+    try {
+      const me = await backendService.getMe();
+      this.authUser = me.user;
+      this.hasCloudSave = Boolean(me.saveSummary);
+      this.cloudSyncStatus = me.user
+        ? me.saveSummary
+          ? 'synced'
+          : 'local'
+        : 'local';
+      if (me.saveSummary?.bestCircuitMs) {
+        this.bestCircuitMs = me.saveSummary.bestCircuitMs;
+      }
+      this.hud.refreshPortalState();
+    } catch {
+      this.cloudSyncStatus = 'offline';
+    }
+  }
+
+  private async handleLogout() {
+    await backendService.logout().catch(() => {});
+    this.authUser = null;
+    this.hasCloudSave = false;
+    this.cloudSyncStatus = 'local';
+    this.hud.refreshPortalState();
+    this.showToast('Signed out of Syndicate Account');
+  }
+
+  private syncRemotePlayerMeshes(players: OnlinePlayerInfo[]) {
+    const activeIds = new Set<string>();
+    for (const p of players) {
+      if (!p.inGame) continue;
+      activeIds.add(p.clientId);
+      let mesh = this.remotePlayerMeshes.get(p.clientId);
+      if (!mesh) {
+        const outfit =
+          OUTFIT_CATALOG.find((o) => o.id === p.outfitId) || OUTFIT_CATALOG[1];
+        const model = createCharacterModel({ role: 'PLAYER', outfit });
+        mesh = model.group;
+        const marker = new THREE.Mesh(
+          new THREE.OctahedronGeometry(0.32, 0),
+          new THREE.MeshBasicMaterial({ color: 0x00f0ff }),
+        );
+        marker.position.y = 2.45;
+        mesh.add(marker);
+        mesh.position.set(p.x, 0, p.z);
+        this.add(mesh);
+        this.remotePlayerMeshes.set(p.clientId, mesh);
+      }
+      mesh.userData.targetX = p.x;
+      mesh.userData.targetZ = p.z;
+      mesh.userData.targetHeading = p.heading;
+    }
+
+    for (const [id, mesh] of this.remotePlayerMeshes) {
+      if (!activeIds.has(id)) {
+        this.remove(mesh);
+        this.remotePlayerMeshes.delete(id);
+      }
+    }
+  }
+
+  private exportSaveData(): SaveGameData {
+    return {
+      cash: Math.round(this.cash),
+      reputation: Math.round(this.reputation),
+      health: Math.round(this.health),
+      armor: Math.round(this.armor),
       currentMissionIndex: this.currentMissionIndex,
-      completedMissionIds: this.completedMissionIds,
+      currentStepIndex: this.currentStepIndex,
+      completedMissionIds: [...this.completedMissionIds],
       collectedPackageIds: this.collectibles
         .filter((c) => c.collected)
         .map((c) => c.id),
       ownedBusinessIds: this.businesses
         .filter((b) => b.owned)
         .map((b) => b.id),
-      ownedOutfitIds: this.ownedOutfitIds,
+      ownedOutfitIds: [...this.ownedOutfitIds],
       activeOutfitId: this.activeOutfitId,
-      storedVehicles: this.storedVehicles,
+      storedVehicles: [...this.storedVehicles],
       weapons: this.weapons.map((w) => ({
         id: w.spec.id,
         unlocked: w.unlocked,
@@ -783,18 +952,182 @@ export class NeonViceGame extends xb.Script {
       })),
       timeOfDay: this.timeOfDay,
       weather: this.weather,
+      bestCircuitMs: this.bestCircuitMs,
+      playtimeSeconds: Math.round(this.playtimeSeconds),
     };
+  }
+
+  private applySaveData(data: SaveGameData) {
+    this.cash = data.cash ?? 1000;
+    this.reputation = data.reputation ?? 50;
+    this.health = Math.max(10, data.health ?? 100);
+    this.armor = data.armor ?? 50;
+    this.wantedLevel = 0;
+    this.wantedHeatTimer = 0;
+    this.currentMissionIndex = Math.min(
+      MISSIONS.length - 1,
+      Math.max(0, data.currentMissionIndex ?? 0),
+    );
+    this.currentStepIndex = Math.max(0, data.currentStepIndex ?? 0);
+    this.completedMissionIds = data.completedMissionIds ?? [];
+    this.ownedOutfitIds = data.ownedOutfitIds ?? ['miami_pastel'];
+    this.activeOutfitId = data.activeOutfitId ?? 'miami_pastel';
+    this.storedVehicles = data.storedVehicles ?? [VehicleClass.SEDAN];
+    this.bestCircuitMs = data.bestCircuitMs ?? this.bestCircuitMs;
+    this.playtimeSeconds = data.playtimeSeconds ?? 0;
+
+    for (const col of this.collectibles) {
+      col.collected = data.collectedPackageIds?.includes(col.id) ?? false;
+      col.mesh.visible = !col.collected;
+    }
+
+    for (const biz of this.businesses) {
+      biz.owned = data.ownedBusinessIds?.includes(biz.id) ?? false;
+    }
+
+    if (data.weapons) {
+      for (const savedW of data.weapons) {
+        const match = this.weapons.find((w) => w.spec.id === savedW.id);
+        if (match) {
+          match.unlocked = savedW.unlocked;
+          match.clipAmmo = savedW.clipAmmo;
+          match.reserveAmmo = savedW.reserveAmmo;
+        }
+      }
+    }
+
+    this.applyOutfitColors(this.activeOutfitId);
+    if (data.weather) this.applyWeatherPreset(data.weather);
+    this.missionStartedAtMs = performance.now();
+    this.syncMissionWaypoint();
+  }
+
+  private startNewGame() {
+    this.cash = 1000;
+    this.reputation = 50;
+    this.health = 100;
+    this.armor = 50;
+    this.wantedLevel = 0;
+    this.wantedHeatTimer = 0;
+    this.reloadTimer = 0;
+    this.fireCooldown = 0;
+    this.currentMissionIndex = 0;
+    this.currentStepIndex = 0;
+    this.completedMissionIds = [];
+    this.ownedOutfitIds = ['miami_pastel'];
+    this.activeOutfitId = 'miami_pastel';
+    this.storedVehicles = [VehicleClass.SEDAN];
+    this.activeWeaponIndex = 1;
+    this.playtimeSeconds = 0;
+    this.lastMissionComplete = null;
+    this.missionStartedAtMs = performance.now();
+
+    for (const w of this.weapons) {
+      w.unlocked = w.spec.id === WeaponId.FISTS || w.spec.id === WeaponId.PISTOL;
+      w.clipAmmo = w.spec.clipSize;
+      w.reserveAmmo = w.spec.isMelee ? 999 : w.spec.clipSize * 4;
+    }
+    for (const col of this.collectibles) {
+      col.collected = false;
+      col.mesh.visible = true;
+    }
+    for (const biz of this.businesses) {
+      biz.owned = false;
+    }
+    for (let i = this.npcs.length - 1; i >= 0; i--) {
+      if (this.npcs[i].role === NPCRole.MISSION_TARGET) {
+        this.remove(this.npcs[i].mesh);
+        this.npcs.splice(i, 1);
+      }
+    }
+    for (let i = this.vehicles.length - 1; i >= 0; i--) {
+      if (this.vehicles[i].isPoliceAI) {
+        this.remove(this.vehicles[i].mesh);
+        this.vehicles.splice(i, 1);
+      }
+    }
+
+    this.applyOutfitColors(this.activeOutfitId);
+    this.playerPos.set(62, 0, 18);
+    this.playerVel.set(0, 0, 0);
+    this.playerGroup.position.copy(this.playerPos);
+    if (this.drivingVehicle) {
+      this.exitVehicle();
+    }
+    this.syncMissionWaypoint();
+    this.mode = GameMode.PLAYING;
+    this.sound.playMissionFanfare();
+    this.triggerStepDialogue();
+    void this.syncCloudSave(false);
+  }
+
+  private saveGame() {
+    this.health = this.maxHealth;
+    const data = this.exportSaveData();
     try {
       localStorage.setItem(SAVE_STORAGE_KEY, JSON.stringify(data));
-      this.health = this.maxHealth;
       this.sound.playCashSound();
-      this.showToast('Progress Saved to Safehouse & Health Restored!');
+      this.showToast(
+        this.authUser
+          ? 'Saved to Safehouse & Syncing to Cloud...'
+          : 'Progress Saved Locally & Health Restored!',
+      );
     } catch {
       this.showToast('Unable to access local storage');
     }
+    void this.syncCloudSave(true);
   }
 
-  private loadSavedGame() {
+  private async syncCloudSave(showFeedback: boolean) {
+    const data = this.exportSaveData();
+    try {
+      localStorage.setItem(SAVE_STORAGE_KEY, JSON.stringify(data));
+    } catch {
+      // Ignore storage quota errors
+    }
+
+    if (!this.authUser) {
+      this.cloudSyncStatus = 'local';
+      return;
+    }
+
+    this.cloudSyncStatus = 'syncing';
+    try {
+      await backendService.putCloudSave(data);
+      this.hasCloudSave = true;
+      this.cloudSyncStatus = 'synced';
+      if (showFeedback) {
+        this.showToast(`Cloud Empire Synced (${this.authUser.username})`);
+      }
+    } catch {
+      this.cloudSyncStatus = 'offline';
+      if (showFeedback) {
+        this.showToast('Cloud sync failed — saved locally');
+      }
+    }
+  }
+
+  private async loadSavedGame() {
+    if (this.drivingVehicle) {
+      this.exitVehicle();
+    }
+    let cloudData: SaveGameData | null = null;
+    if (this.authUser) {
+      try {
+        cloudData = await backendService.getCloudSave();
+      } catch {
+        cloudData = null;
+      }
+    }
+
+    if (cloudData) {
+      this.applySaveData(cloudData);
+      this.mode = GameMode.PLAYING;
+      this.sound.playMissionFanfare();
+      this.showToast(`Loaded Cloud Empire (${this.authUser?.username})`);
+      return;
+    }
+
     try {
       const raw = localStorage.getItem(SAVE_STORAGE_KEY);
       if (!raw) {
@@ -802,40 +1135,7 @@ export class NeonViceGame extends xb.Script {
         return;
       }
       const data = JSON.parse(raw) as SaveGameData;
-      this.cash = data.cash ?? 1000;
-      this.reputation = data.reputation ?? 50;
-      this.health = data.health ?? 100;
-      this.armor = data.armor ?? 50;
-      this.currentMissionIndex = data.currentMissionIndex ?? 0;
-      this.currentStepIndex = 0;
-      this.completedMissionIds = data.completedMissionIds ?? [];
-      this.ownedOutfitIds = data.ownedOutfitIds ?? ['miami_pastel'];
-      this.activeOutfitId = data.activeOutfitId ?? 'miami_pastel';
-      this.storedVehicles = data.storedVehicles ?? [VehicleClass.SEDAN];
-
-      for (const col of this.collectibles) {
-        col.collected = data.collectedPackageIds?.includes(col.id) ?? false;
-        col.mesh.visible = !col.collected;
-      }
-
-      for (const biz of this.businesses) {
-        biz.owned = data.ownedBusinessIds?.includes(biz.id) ?? false;
-      }
-
-      if (data.weapons) {
-        for (const savedW of data.weapons) {
-          const match = this.weapons.find((w) => w.spec.id === savedW.id);
-          if (match) {
-            match.unlocked = savedW.unlocked;
-            match.clipAmmo = savedW.clipAmmo;
-            match.reserveAmmo = savedW.reserveAmmo;
-          }
-        }
-      }
-
-      this.applyOutfitColors(this.activeOutfitId);
-      if (data.weather) this.applyWeatherPreset(data.weather);
-      this.syncMissionWaypoint();
+      this.applySaveData(data);
       this.mode = GameMode.PLAYING;
       this.sound.playMissionFanfare();
       this.showToast('Loaded Saved Syndicate Empire');
@@ -845,6 +1145,7 @@ export class NeonViceGame extends xb.Script {
   }
 
   private hasSavedGame(): boolean {
+    if (this.hasCloudSave) return true;
     try {
       return Boolean(localStorage.getItem(SAVE_STORAGE_KEY));
     } catch {
@@ -904,6 +1205,8 @@ export class NeonViceGame extends xb.Script {
     const dt = Math.min(rawDt || 0.016, 0.05);
 
     this.animateOceanAndWorld(dt);
+    this.updateRemotePlayers(dt);
+    this.updateRealtimeSync(dt);
 
     if (this.mode === GameMode.TITLE) {
       this.updateTitleCamera(dt);
@@ -912,6 +1215,7 @@ export class NeonViceGame extends xb.Script {
     }
 
     if (this.mode === GameMode.PLAYING) {
+      this.playtimeSeconds += dt;
       this.updatePlayerOrVehicle(dt);
       this.updateTrafficSignals(dt);
       this.updateTrafficVehicles(dt);
@@ -938,6 +1242,47 @@ export class NeonViceGame extends xb.Script {
     }
 
     this.hud.update(this.buildHUDSnapshot());
+  }
+
+  private updateRemotePlayers(dt: number) {
+    const damp = 1 - Math.exp(-8 * dt);
+    for (const mesh of this.remotePlayerMeshes.values()) {
+      const tx = Number(mesh.userData.targetX ?? mesh.position.x);
+      const tz = Number(mesh.userData.targetZ ?? mesh.position.z);
+      const th = Number(mesh.userData.targetHeading ?? mesh.rotation.y);
+      mesh.position.x += (tx - mesh.position.x) * damp;
+      mesh.position.z += (tz - mesh.position.z) * damp;
+      mesh.rotation.y = th;
+    }
+  }
+
+  private updateRealtimeSync(dt: number) {
+    this.presenceTimer += dt;
+    if (this.presenceTimer >= 0.45) {
+      this.presenceTimer = 0;
+      backendService.sendPresence({
+        inGame: this.mode === GameMode.PLAYING,
+        username: this.authUser?.username,
+        district:
+          this.mode === GameMode.TITLE
+            ? 'Portal Lobby'
+            : this.getCurrentDistrictName(),
+        x: Math.round(this.playerPos.x * 10) / 10,
+        z: Math.round(this.playerPos.z * 10) / 10,
+        heading: this.playerHeading,
+        vehicle: this.drivingVehicle?.spec.name ?? null,
+        wantedLevel: this.wantedLevel,
+        outfitId: this.activeOutfitId,
+      });
+    }
+
+    if (this.mode === GameMode.PLAYING && this.authUser) {
+      this.autoSaveTimer += dt;
+      if (this.autoSaveTimer >= 25) {
+        this.autoSaveTimer = 0;
+        void this.syncCloudSave(false);
+      }
+    }
   }
 
   private animateOceanAndWorld(dt: number) {
@@ -997,8 +1342,8 @@ export class NeonViceGame extends xb.Script {
     this.sound.setDrivingState(false, 0);
 
     // On-Foot Movement
-    let moveZ = 0;
-    let moveX = 0;
+    let moveZ = this.virtualMove.z;
+    let moveX = this.virtualMove.x;
     if (this.keysHeld.has('KeyW') || this.keysHeld.has('ArrowUp')) moveZ += 1;
     if (this.keysHeld.has('KeyS') || this.keysHeld.has('ArrowDown')) moveZ -= 1;
     if (this.keysHeld.has('KeyA') || this.keysHeld.has('ArrowLeft')) moveX -= 1;
@@ -1093,8 +1438,8 @@ export class NeonViceGame extends xb.Script {
 
   private updateDrivenVehicle(v: ActiveVehicle, dt: number) {
     const spec = v.spec;
-    let throttle = 0;
-    let steer = 0;
+    let throttle = this.virtualMove.z;
+    let steer = -this.virtualMove.x;
     if (this.keysHeld.has('KeyW') || this.keysHeld.has('ArrowUp'))
       throttle += 1;
     if (this.keysHeld.has('KeyS') || this.keysHeld.has('ArrowDown'))
@@ -1363,10 +1708,11 @@ export class NeonViceGame extends xb.Script {
           const dx = this.playerPos.x - v.position.x;
           const dz = this.playerPos.z - v.position.z;
           const dist = Math.hypot(dx, dz);
-          if (dist > 7) {
+          if (dist > 6.5) {
             const targetH = Math.atan2(dx, dz);
             v.heading = targetH;
-            const step = 16 * dt;
+            const spd = 14 + this.wantedLevel * 1.6;
+            const step = spd * dt;
             const nx = v.position.x + Math.sin(v.heading) * step;
             const nz = v.position.z + Math.cos(v.heading) * step;
             if (
@@ -1376,6 +1722,9 @@ export class NeonViceGame extends xb.Script {
               v.position.set(nx, 0, nz);
               v.mesh.position.copy(v.position);
               v.mesh.rotation.y = v.heading;
+              for (const w of v.wheels) {
+                w.rotation.x += spd * dt * 1.5;
+              }
             }
           }
         }
@@ -1384,9 +1733,57 @@ export class NeonViceGame extends xb.Script {
 
       if (!v.isTrafficAI || !v.aiLaneAxis || !v.aiDirection) continue;
 
-      // Check if approaching a red traffic signal or player
+      // Stop for player nearby
       const distToPlayer = v.position.distanceTo(this.playerPos);
-      if (distToPlayer < 6.5) {
+      if (distToPlayer < 7.2) {
+        v.speed = 0;
+        continue;
+      }
+
+      // Respect red/yellow traffic signals ahead at [-40, 0, 40]
+      let blockedByLight = false;
+      for (const sig of this.trafficSignals) {
+        const aheadCoord =
+          v.aiLaneAxis === 'z'
+            ? (sig.position.z - v.position.z) * v.aiDirection
+            : (sig.position.x - v.position.x) * v.aiDirection;
+        const perpDist =
+          v.aiLaneAxis === 'z'
+            ? Math.abs(sig.position.x - v.position.x)
+            : Math.abs(sig.position.z - v.position.z);
+        if (perpDist < 8 && aheadCoord > 4 && aheadCoord < 13) {
+          const nsStopped =
+            v.aiLaneAxis === 'z' &&
+            (sig.state === 'EW_GREEN' || sig.state === 'EW_YELLOW');
+          const ewStopped =
+            v.aiLaneAxis === 'x' &&
+            (sig.state === 'NS_GREEN' || sig.state === 'NS_YELLOW');
+          if (nsStopped || ewStopped) {
+            blockedByLight = true;
+            break;
+          }
+        }
+      }
+
+      // Stop if another vehicle is right ahead
+      let blockedByVehicle = false;
+      for (const other of this.vehicles) {
+        if (other === v) continue;
+        const ahead =
+          v.aiLaneAxis === 'z'
+            ? (other.position.z - v.position.z) * v.aiDirection
+            : (other.position.x - v.position.x) * v.aiDirection;
+        const side =
+          v.aiLaneAxis === 'z'
+            ? Math.abs(other.position.x - v.position.x)
+            : Math.abs(other.position.z - v.position.z);
+        if (side < 2.8 && ahead > 0 && ahead < 7.5) {
+          blockedByVehicle = true;
+          break;
+        }
+      }
+
+      if (blockedByLight || blockedByVehicle) {
         v.speed = 0;
         continue;
       }
@@ -1638,6 +2035,7 @@ export class NeonViceGame extends xb.Script {
         .normalize();
 
       let hitNpc: ActiveNPC | null = null;
+      let hitVehicle: ActiveVehicle | null = null;
       let bestDist = w.spec.range;
 
       for (const npc of this.npcs) {
@@ -1648,16 +2046,33 @@ export class NeonViceGame extends xb.Script {
         if (d > bestDist || d < 0.2) continue;
         _scratchVec1.normalize();
         const dot = _scratchVec1.dot(spreadDir);
-        const angleThreshold = w.spec.isMelee ? 0.55 : 0.94;
+        const angleThreshold = w.spec.isMelee ? 0.55 : 0.93;
         if (dot >= angleThreshold) {
           bestDist = d;
           hitNpc = npc;
         }
       }
 
+      if (!hitNpc && !w.spec.isMelee) {
+        for (const veh of this.vehicles) {
+          if (veh.isPlayerDriven) continue;
+          _scratchVec1.subVectors(veh.position, this.playerPos);
+          _scratchVec1.y = 0;
+          const d = _scratchVec1.length();
+          if (d > bestDist || d < 0.5) continue;
+          _scratchVec1.normalize();
+          if (_scratchVec1.dot(spreadDir) >= 0.94) {
+            bestDist = d;
+            hitVehicle = veh;
+          }
+        }
+      }
+
       const endPoint = hitNpc
         ? hitNpc.position.clone().add(new THREE.Vector3(0, 1.2, 0))
-        : muzzlePos.clone().addScaledVector(spreadDir, w.spec.range);
+        : hitVehicle
+          ? hitVehicle.position.clone().add(new THREE.Vector3(0, 0.9, 0))
+          : muzzlePos.clone().addScaledVector(spreadDir, w.spec.range);
 
       if (!w.spec.isMelee) {
         this.spawnBulletTracer(muzzlePos, endPoint, w.spec.color);
@@ -1666,7 +2081,29 @@ export class NeonViceGame extends xb.Script {
       if (hitNpc) {
         this.damageNPC(hitNpc, w.spec.damage, true);
         this.spawnParticleBurst(endPoint, w.spec.color, 5);
+      } else if (hitVehicle) {
+        this.damageVehicle(hitVehicle, w.spec.damage, endPoint);
       }
+    }
+  }
+
+  private damageVehicle(
+    v: ActiveVehicle,
+    dmg: number,
+    hitPos: THREE.Vector3,
+  ) {
+    v.health -= dmg;
+    this.spawnParticleBurst(hitPos, 0xfbbf24, 4);
+    if (v.health <= 0) {
+      this.spawnParticleBurst(v.position.clone().add(new THREE.Vector3(0, 1, 0)), 0xff2a85, 18);
+      this.spawnParticleBurst(v.position.clone().add(new THREE.Vector3(0, 1.2, 0)), 0xfbbf24, 14);
+      this.cameraShake = 0.45;
+      this.remove(v.mesh);
+      const idx = this.vehicles.indexOf(v);
+      if (idx >= 0) this.vehicles.splice(idx, 1);
+      this.cash += 150;
+      this.reputation += 25;
+      this.addWantedHeat(2, 'Vehicle Destroyed — VCPD Alerted!');
     }
   }
 
@@ -1702,6 +2139,12 @@ export class NeonViceGame extends xb.Script {
     const prev = this.wantedLevel;
     this.wantedLevel = Math.min(5, Math.max(this.wantedLevel, prev + starsDelta));
     this.showToast(`★ WANTED LEVEL ${this.wantedLevel}: ${reason}`);
+
+    if (this.wantedLevel >= 3 && this.wantedLevel > prev && this.authUser) {
+      void backendService
+        .reportWantedAlert(this.wantedLevel, this.getCurrentDistrictName())
+        .catch(() => {});
+    }
 
     // Spawn a pursuing Police Interceptor Cruiser if Wanted >= 2
     if (this.wantedLevel >= 2) {
@@ -1932,18 +2375,33 @@ export class NeonViceGame extends xb.Script {
 
     if (stepComplete) {
       if (step.compoundQuery) {
-        // Open Bio-Chem Lab and verify the mission compound automatically
+        this.mode = GameMode.BIOCHEM_LAB;
         void this.hud.triggerLabQuery(step.compoundQuery);
       }
 
       this.currentStepIndex++;
       if (this.currentStepIndex >= mission.steps.length) {
         // Mission Complete!
+        const durationMs = Math.max(
+          1000,
+          Math.round(performance.now() - this.missionStartedAtMs),
+        );
+        if (mission.id === 'm3_street_heat') {
+          this.bestCircuitMs = this.bestCircuitMs
+            ? Math.min(this.bestCircuitMs, durationMs)
+            : durationMs;
+        }
         this.cash += mission.rewardCash;
         this.reputation += mission.rewardReputation;
         if (!this.completedMissionIds.includes(mission.id)) {
           this.completedMissionIds.push(mission.id);
         }
+        this.lastMissionComplete = {
+          title: mission.title,
+          rewardCash: mission.rewardCash,
+          rewardRep: mission.rewardReputation,
+          durationMs,
+        };
         this.sound.playMissionFanfare();
         this.showToast(
           `MISSION PASSED: ${mission.title} (+$${mission.rewardCash.toLocaleString()} & +${mission.rewardReputation} REP)`,
@@ -1953,8 +2411,25 @@ export class NeonViceGame extends xb.Script {
           this.currentMissionIndex + 1,
         );
         this.currentStepIndex = 0;
+        this.missionStartedAtMs = performance.now();
         this.syncMissionWaypoint();
         this.triggerStepDialogue();
+        if (!step.compoundQuery) {
+          this.mode = GameMode.MISSION_COMPLETE;
+          if (document.pointerLockElement) {
+            try {
+              document.exitPointerLock();
+            } catch {
+              // Ignore
+            }
+          }
+        }
+        if (this.authUser) {
+          void backendService
+            .reportMissionComplete(mission.id, durationMs)
+            .catch(() => {});
+        }
+        void this.syncCloudSave(false);
       } else {
         this.sound.playCashSound();
         this.syncMissionWaypoint();
@@ -2088,6 +2563,7 @@ export class NeonViceGame extends xb.Script {
     this.showToast(
       `Acquired ${biz.name}! Passive Income +$${biz.incomePerMinute}/min`,
     );
+    void this.syncCloudSave(false);
   }
 
   private showToast(msg: string) {
@@ -2174,6 +2650,15 @@ export class NeonViceGame extends xb.Script {
       activeOutfitId: this.activeOutfitId,
       storedVehicles: this.storedVehicles,
       completedMissionIds: this.completedMissionIds,
+      authUser: this.authUser,
+      hasCloudSave: this.hasCloudSave,
+      cloudSyncStatus: this.cloudSyncStatus,
+      onlineCount: this.onlineCount,
+      onlinePlayers: this.onlinePlayers,
+      playtimeSeconds: Math.round(this.playtimeSeconds),
+      bestCircuitMs: this.bestCircuitMs,
+      lastMissionComplete: this.lastMissionComplete,
+      pointerLocked: Boolean(document.pointerLockElement),
     };
   }
 

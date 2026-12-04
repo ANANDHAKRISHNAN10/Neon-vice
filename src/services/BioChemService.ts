@@ -19,6 +19,7 @@ export interface PubChemCompoundProfile {
   lipinskiPass: boolean;
   veberPass: boolean;
   bbbPermeable: boolean;
+  fromCache?: boolean;
 }
 
 const cache = new Map<string, PubChemCompoundProfile>();
@@ -41,6 +42,27 @@ export async function fetchPubChemCompound(
   }
 
   const encoded = encodeURIComponent(compoundName.trim());
+
+  // Prefer backend-cached PubChem endpoint (persists discoveries to PostgreSQL & broadcasts dispatch)
+  try {
+    const backendRes = await fetch(`/api/biochem/lookup?name=${encoded}`, {
+      credentials: 'include',
+    });
+    if (backendRes.ok) {
+      const data = (await backendRes.json()) as {
+        profile: PubChemCompoundProfile;
+        fromCache: boolean;
+      };
+      if (data?.profile?.cid) {
+        const profile = { ...data.profile, fromCache: data.fromCache };
+        cache.set(normalized, profile);
+        return profile;
+      }
+    }
+  } catch {
+    // Fall back to direct PubChem client query if backend isn't reachable
+  }
+
   const cidUrl = `https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/${encoded}/cids/JSON`;
   const cidRes = await fetchWithRetry(cidUrl);
   const cidData = await cidRes.json();

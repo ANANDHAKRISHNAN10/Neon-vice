@@ -54,11 +54,9 @@ export class SoundEngine {
       (this.radioStationIndex + 1) % RADIO_STATIONS.length;
     const station = RADIO_STATIONS[this.radioStationIndex];
     this.playUIClick();
-    if (this.isDriving) {
-      this.stopRadioLoop();
-      if (station.bpm > 0) {
-        this.startRadioLoop();
-      }
+    this.stopRadioLoop();
+    if (station.bpm > 0 && !this.muted) {
+      this.startRadioLoop();
     }
     return { name: station.name, genre: station.genre };
   }
@@ -72,7 +70,9 @@ export class SoundEngine {
     if (driving && !this.isDriving) {
       this.isDriving = true;
       this.startEngineAudio();
-      this.startRadioLoop();
+      if (!this.radioTimer) {
+        this.startRadioLoop();
+      }
     } else if (!driving && this.isDriving) {
       this.isDriving = false;
       this.stopEngineAudio();
@@ -139,7 +139,7 @@ export class SoundEngine {
 
     const stepMs = (60 / station.bpm / 2) * 1000;
     this.radioTimer = window.setInterval(() => {
-      if (!this.isDriving || this.muted) return;
+      if (this.muted) return;
       this.playSynthStep(station);
     }, stepMs);
   }
@@ -161,7 +161,7 @@ export class SoundEngine {
     const octaveBoost = step % 8 === 0 ? 0.5 : step % 4 === 2 ? 2 : 1;
     const freq = station.rootNote * Math.pow(2, semi / 12) * octaveBoost;
 
-    // Bass / Arpeggio note
+    // 1. Arpeggio Synth Lead
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = step % 2 === 0 ? 'sawtooth' : 'triangle';
@@ -169,9 +169,9 @@ export class SoundEngine {
 
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(900 + Math.sin(step * 0.4) * 500, now);
+    filter.frequency.setValueAtTime(1100 + Math.sin(step * 0.4) * 550, now);
 
-    const vol = 0.045 * this.masterVolume;
+    const vol = 0.042 * this.masterVolume;
     gain.gain.setValueAtTime(vol, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
 
@@ -180,6 +180,35 @@ export class SoundEngine {
     gain.connect(ctx.destination);
     osc.start(now);
     osc.stop(now + 0.24);
+
+    // 2. Driving 80s Sub Bass Pulse on every beat
+    if (step % 2 === 0) {
+      const bassOsc = ctx.createOscillator();
+      const bassGain = ctx.createGain();
+      bassOsc.type = 'triangle';
+      bassOsc.frequency.setValueAtTime(station.rootNote * 0.5, now);
+      bassGain.gain.setValueAtTime(0.075 * this.masterVolume, now);
+      bassGain.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+      bassOsc.connect(bassGain);
+      bassGain.connect(ctx.destination);
+      bassOsc.start(now);
+      bassOsc.stop(now + 0.2);
+    }
+
+    // 3. Analog Kick on 1 & 3 (step % 4 === 0)
+    if (step % 4 === 0) {
+      const kick = ctx.createOscillator();
+      const kickGain = ctx.createGain();
+      kick.type = 'sine';
+      kick.frequency.setValueAtTime(115, now);
+      kick.frequency.exponentialRampToValueAtTime(40, now + 0.12);
+      kickGain.gain.setValueAtTime(0.09 * this.masterVolume, now);
+      kickGain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+      kick.connect(kickGain);
+      kickGain.connect(ctx.destination);
+      kick.start(now);
+      kick.stop(now + 0.14);
+    }
   }
 
   public playWeaponFire(weapon: WeaponId) {
